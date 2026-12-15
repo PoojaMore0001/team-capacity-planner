@@ -5,7 +5,7 @@ const Project = require('../models/Project');
 const Allocation = require('../models/Allocation');
 const Leave = require('../models/Leave');
 const { saveAllocation } = require('../services/allocationService');
-const { workingDates, validateRange } = require('../utils/dateUtils');
+const { workingDates, validateRange, parseDateOnly, addDays, toISO } = require('../utils/dateUtils');
 const router = express.Router();
 
 function asyncRoute(fn) { return (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next); }
@@ -25,8 +25,17 @@ router.get('/leaves', asyncRoute(async (req,res) => res.json(await Leave.find().
 router.post('/leaves', asyncRoute(async (req,res) => {
   const missing = requireFields(req.body, ['memberId','startDate','endDate']); if(missing.length) return res.status(400).json({message:missing.join(', ')});
   const err = validateRange(req.body.startDate, req.body.endDate); if(err) return res.status(400).json({message:err});
-  if(!mongoose.isValidObjectId(req.body.memberId) || !await Member.exists({_id:req.body.memberId})) return res.status(400).json({message:'Member not found.'});
-  res.status(201).json(await Leave.create(req.body));
+  if(!mongoose.isValidObjectId(req.body.memberId)) return res.status(400).json({message:'Member not found.'});
+  const session = await mongoose.startSession(); let created;
+  try { await session.withTransaction(async()=>{
+    const member = await Member.findByIdAndUpdate(req.body.memberId,{$inc:{capacityVersion:1}},{new:true,session});
+    if(!member) { const e=new Error('Member not found.'); e.status=400; throw e; }
+    const allocations=await Allocation.find({memberId:member._id,startDate:{$lte:req.body.endDate},endDate:{$gte:req.body.startDate}}).session(session).lean();
+    const conflicts=workingDates(req.body.startDate,req.body.endDate).flatMap(date=>{const booked=allocations.filter(a=>a.startDate<=date&&a.endDate>=date).reduce((sum,a)=>sum+a.hoursPerDay,0);return booked>0?[{date,capacity:0,alreadyBooked:booked,requested:0}]:[];});
+    if(conflicts.length){const e=new Error('Cannot add leave while the member has allocations on those days.');e.status=409;e.details=conflicts;throw e;}
+    [created]=await Leave.create([{...req.body}],{session});
+  }); } finally { await session.endSession(); }
+  res.status(201).json(created);
 }));
 router.get('/allocations', asyncRoute(async (req,res) => res.json(await Allocation.find().populate('memberId','name role dailyCapacityHours').populate('projectId','name client').sort('startDate'))));
 router.post('/allocations', asyncRoute(async (req,res) => res.status(201).json(await saveAllocation(req.body))));
@@ -46,8 +55,9 @@ router.get('/members/:id/availability', asyncRoute(async (req,res) => {
   res.json({member:{id:member._id,name:member.name},days});
 }));
 router.get('/reports/utilization', asyncRoute(async (req,res) => {
-  const {weekStart} = req.query; const dates=workingDates(weekStart, weekStart && (()=>{const d=new Date(`${weekStart}T00:00:00Z`);d.setUTCDate(d.getUTCDate()+4);return d.toISOString().slice(0,10)})());
-  if(!dates.length || new Date(`${weekStart}T00:00:00Z`).getUTCDay()!==1) return res.status(400).json({message:'weekStart must be a Monday in YYYY-MM-DD format.'});
+  const {weekStart} = req.query; const start=parseDateOnly(weekStart);
+  if(!start || start.getUTCDay()!==1) return res.status(400).json({message:'weekStart must be a Monday in YYYY-MM-DD format.'});
+  const dates=workingDates(weekStart,toISO(addDays(start,4)));
   const from=dates[0],to=dates[4]; const [members,allocations,leaves]=await Promise.all([Member.find().lean(),Allocation.find({startDate:{$lte:to},endDate:{$gte:from}}).lean(),Leave.find({startDate:{$lte:to},endDate:{$gte:from}}).lean()]);
   const report=members.map(m=>{let availableHours=0,bookedHours=0;for(const date of dates){const leave=leaves.some(l=>String(l.memberId)===String(m._id)&&l.startDate<=date&&l.endDate>=date);const capacity=leave?0:m.dailyCapacityHours;const booked=allocations.filter(a=>String(a.memberId)===String(m._id)&&a.startDate<=date&&a.endDate>=date).reduce((s,a)=>s+a.hoursPerDay,0);availableHours+=capacity;bookedHours+=booked;}const utilization=availableHours===0?0:Math.round(bookedHours/availableHours*100);return {memberId:m._id,name:m.name,role:m.role,availableHours,bookedHours,utilizationPercent:utilization,status:availableHours===0?'on leave':utilization>100?'over':utilization>=70?'healthy':'under'};});
   res.json({weekStart:from,weekEnd:to,members:report});
