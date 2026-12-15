@@ -18,7 +18,7 @@ docker compose up -d
 Wait a few seconds, then initialise the single-node replica set once:
 
 ```bash
-docker exec team-capacity-mongo mongosh --eval "rs.initiate()"
+docker exec team-capacity-mongo mongosh --eval "rs.initiate({_id:'rs0',members:[{_id:0,host:'localhost:27017'}]})"
 ```
 
 If it says the replica set is already initialised, continue. Alternatively, use a MongoDB Atlas connection string whose cluster supports transactions.
