@@ -1,35 +1,37 @@
 // Dates are 'YYYY-MM-DD' strings. Ranges are inclusive on both ends.
-// Number of working days (Mon–Fri) from start to end, inclusive.
+function parseUTC(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  const [year, month, day] = value.split('-').map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return null;
+  return date;
+}
 function countWorkingDays(start, end) {
+  const first = parseUTC(start), last = parseUTC(end);
+  if (!first || !last || first > last) return 0;
   let count = 0;
-  const d = new Date(start);
-  const last = new Date(end);
-  while (d < last) {
-    const day = d.getDay();
-    if (day !== 0 && day !== 7) count++;
-    d.setDate(d.getDate() + 1);
+  for (let d = first; d <= last; d.setUTCDate(d.getUTCDate() + 1)) {
+    const day = d.getUTCDay();
+    if (day >= 1 && day <= 5) count++;
   }
   return count;
 }
-// True if the two inclusive date ranges share at least one day.
 function rangesOverlap(aStart, aEnd, bStart, bEnd) {
-  return aStart < bEnd && bStart < aEnd;
+  return aStart <= bEnd && bStart <= aEnd;
 }
-// Total hours booked on one date across a member's allocations.
 function bookedHoursOn(allocations, date) {
   return allocations
     .filter(a => rangesOverlap(a.startDate, a.endDate, date, date))
-    .reduce((sum, a) => sum + a.hoursPerDay);
+    .reduce((sum, a) => sum + Number(a.hoursPerDay), 0);
 }
-// True if adding newAlloc would push any day over capacity.
 function hasConflict(allocations, newAlloc, capacity) {
-  const d = new Date(newAlloc.startDate);
-  while (d <= new Date(newAlloc.endDate)) {
+  const first = parseUTC(newAlloc.startDate), last = parseUTC(newAlloc.endDate);
+  if (!first || !last || first > last) return false;
+  for (let d = first; d <= last; d.setUTCDate(d.getUTCDate() + 1)) {
+    const day = d.getUTCDay();
+    if (day === 0 || day === 6) continue;
     const iso = d.toISOString().slice(0, 10);
-    if (bookedHoursOn(allocations, iso) + newAlloc.hoursPerDay > capacity) {
-      return true;
-    }
-    d.setDate(d.getDate() + 1);
+    if (bookedHoursOn(allocations, iso) + Number(newAlloc.hoursPerDay) > capacity) return true;
   }
   return false;
 }

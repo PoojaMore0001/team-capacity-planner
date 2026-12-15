@@ -1,0 +1,55 @@
+const express = require('express');
+const mongoose = require('mongoose');
+const Member = require('../models/Member');
+const Project = require('../models/Project');
+const Allocation = require('../models/Allocation');
+const Leave = require('../models/Leave');
+const { saveAllocation } = require('../services/allocationService');
+const { workingDates, validateRange } = require('../utils/dateUtils');
+const router = express.Router();
+
+function asyncRoute(fn) { return (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next); }
+function requireFields(body, fields) { return fields.filter(f => body[f] === undefined || body[f] === '').map(f => `${f} is required`); }
+
+router.get('/members', asyncRoute(async (req,res) => res.json(await Member.find().select('-capacityVersion').sort('name'))));
+router.post('/members', asyncRoute(async (req,res) => {
+  const missing = requireFields(req.body, ['name','role','dailyCapacityHours']); if(missing.length) return res.status(400).json({message:missing.join(', ')});
+  res.status(201).json(await Member.create(req.body));
+}));
+router.get('/projects', asyncRoute(async (req,res) => res.json(await Project.find().sort('name'))));
+router.post('/projects', asyncRoute(async (req,res) => {
+  const missing = requireFields(req.body, ['name','client']); if(missing.length) return res.status(400).json({message:missing.join(', ')});
+  res.status(201).json(await Project.create(req.body));
+}));
+router.get('/leaves', asyncRoute(async (req,res) => res.json(await Leave.find().populate('memberId','name').sort('startDate'))));
+router.post('/leaves', asyncRoute(async (req,res) => {
+  const missing = requireFields(req.body, ['memberId','startDate','endDate']); if(missing.length) return res.status(400).json({message:missing.join(', ')});
+  const err = validateRange(req.body.startDate, req.body.endDate); if(err) return res.status(400).json({message:err});
+  if(!mongoose.isValidObjectId(req.body.memberId) || !await Member.exists({_id:req.body.memberId})) return res.status(400).json({message:'Member not found.'});
+  res.status(201).json(await Leave.create(req.body));
+}));
+router.get('/allocations', asyncRoute(async (req,res) => res.json(await Allocation.find().populate('memberId','name role dailyCapacityHours').populate('projectId','name client').sort('startDate'))));
+router.post('/allocations', asyncRoute(async (req,res) => res.status(201).json(await saveAllocation(req.body))));
+router.put('/allocations/:id', asyncRoute(async (req,res) => {
+  if(!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({message:'Invalid allocation id.'});
+  res.json(await saveAllocation(req.body, req.params.id));
+}));
+router.delete('/allocations/:id', asyncRoute(async (req,res) => {
+  const item = await Allocation.findByIdAndDelete(req.params.id); if(!item) return res.status(404).json({message:'Allocation not found.'});
+  await Member.findByIdAndUpdate(item.memberId, {$inc:{capacityVersion:1}}); res.json({message:'Allocation deleted.'});
+}));
+router.get('/members/:id/availability', asyncRoute(async (req,res) => {
+  const {from,to} = req.query; const err = validateRange(from,to); if(err) return res.status(400).json({message:err});
+  const member = await Member.findById(req.params.id); if(!member) return res.status(404).json({message:'Member not found.'});
+  const [allocations, leaves] = await Promise.all([Allocation.find({memberId:member._id,startDate:{$lte:to},endDate:{$gte:from}}).lean(),Leave.find({memberId:member._id,startDate:{$lte:to},endDate:{$gte:from}}).lean()]);
+  const days = workingDates(from,to).map(date=>{const onLeave=leaves.some(l=>l.startDate<=date&&l.endDate>=date);const bookedHours=allocations.filter(a=>a.startDate<=date&&a.endDate>=date).reduce((s,a)=>s+a.hoursPerDay,0);const capacity=onLeave?0:member.dailyCapacityHours;return {date,capacity,bookedHours,freeHours:Math.max(0,capacity-bookedHours),onLeave};});
+  res.json({member:{id:member._id,name:member.name},days});
+}));
+router.get('/reports/utilization', asyncRoute(async (req,res) => {
+  const {weekStart} = req.query; const dates=workingDates(weekStart, weekStart && (()=>{const d=new Date(`${weekStart}T00:00:00Z`);d.setUTCDate(d.getUTCDate()+4);return d.toISOString().slice(0,10)})());
+  if(!dates.length || new Date(`${weekStart}T00:00:00Z`).getUTCDay()!==1) return res.status(400).json({message:'weekStart must be a Monday in YYYY-MM-DD format.'});
+  const from=dates[0],to=dates[4]; const [members,allocations,leaves]=await Promise.all([Member.find().lean(),Allocation.find({startDate:{$lte:to},endDate:{$gte:from}}).lean(),Leave.find({startDate:{$lte:to},endDate:{$gte:from}}).lean()]);
+  const report=members.map(m=>{let availableHours=0,bookedHours=0;for(const date of dates){const leave=leaves.some(l=>String(l.memberId)===String(m._id)&&l.startDate<=date&&l.endDate>=date);const capacity=leave?0:m.dailyCapacityHours;const booked=allocations.filter(a=>String(a.memberId)===String(m._id)&&a.startDate<=date&&a.endDate>=date).reduce((s,a)=>s+a.hoursPerDay,0);availableHours+=capacity;bookedHours+=booked;}const utilization=availableHours===0?0:Math.round(bookedHours/availableHours*100);return {memberId:m._id,name:m.name,role:m.role,availableHours,bookedHours,utilizationPercent:utilization,status:availableHours===0?'on leave':utilization>100?'over':utilization>=70?'healthy':'under'};});
+  res.json({weekStart:from,weekEnd:to,members:report});
+}));
+module.exports = router;
